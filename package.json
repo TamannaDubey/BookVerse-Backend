@@ -20,7 +20,7 @@
     "jsonwebtoken": "^9.0.3",
     "multer": "^2.3.0",
     "pg": "^8.23.1",
-    "pg-hstore": "^3.0.4",
+    "pg-hstore": "^2.3.4",
     "razorpay": "^2.9.8",
     "sequelize": "^6.37.8",
     "@supabase/supabase-js": "^2.89.0"
