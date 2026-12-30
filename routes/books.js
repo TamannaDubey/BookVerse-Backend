@@ -1,43 +1,20 @@
 const express = require("express");
 const multer = require("multer");
 const path = require("path");
-const fs = require("fs");
+const crypto = require("crypto");
 
 const Book = require("../models/Book");
 const adminAuth = require("../middleware/adminAuth");
+const supabase = require("../supabase");
 
 const router = express.Router();
 
+const BUCKET_NAME = "book-files";
 // =====================================================
-// UPLOAD DIRECTORY
-// =====================================================
-
-const uploadDir = path.join(__dirname, "../uploads/books");
-
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
-// =====================================================
-// MULTER STORAGE
+// MULTER MEMORY STORAGE
 // =====================================================
 
-const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadDir);
-  },
-
-  filename: function (req, file, cb) {
-    const uniqueName =
-      Date.now() +
-      "-" +
-      Math.round(Math.random() * 1e9) +
-      path.extname(file.originalname).toLowerCase();
-
-    cb(null, uniqueName);
-  }
-});
-
+const storage = multer.memoryStorage();
 // =====================================================
 // FILE VALIDATION
 // =====================================================
