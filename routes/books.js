@@ -1,3 +1,4 @@
+```js
 const express = require("express");
 const multer = require("multer");
 const path = require("path");
@@ -10,11 +11,14 @@ const supabase = require("../supabase");
 const router = express.Router();
 
 const BUCKET_NAME = "book-files";
+const SIGNED_URL_EXPIRY = 60 * 60; // 1 hour
+
 // =====================================================
 // MULTER MEMORY STORAGE
 // =====================================================
 
 const storage = multer.memoryStorage();
+
 // =====================================================
 // FILE VALIDATION
 // =====================================================
@@ -22,21 +26,18 @@ const storage = multer.memoryStorage();
 const fileFilter = (req, file, cb) => {
   const extension = path.extname(file.originalname).toLowerCase();
 
-  // BOOK PDF
-  if (file.fieldname === "book_file") {
-    if (extension !== ".pdf" || file.mimetype !== "application/pdf") {
-      return cb(new Error("Book file must be PDF only"));
+  if (
+    file.fieldname === "book_file" ||
+    file.fieldname === "sample_file"
+  ) {
+    if (
+      extension !== ".pdf" ||
+      file.mimetype !== "application/pdf"
+    ) {
+      return cb(new Error("Book and sample files must be PDF only"));
     }
   }
 
-  // SAMPLE PDF
-  if (file.fieldname === "sample_file") {
-    if (extension !== ".pdf" || file.mimetype !== "application/pdf") {
-      return cb(new Error("Sample file must be PDF only"));
-    }
-  }
-
-  // COVER IMAGE
   if (file.fieldname === "cover_file") {
     const allowedImages = [".jpg", ".jpeg", ".png"];
     const allowedMime = ["image/jpeg", "image/png"];
@@ -57,11 +58,100 @@ const fileFilter = (req, file, cb) => {
 const upload = multer({
   storage,
   fileFilter,
-
   limits: {
-    fileSize: 50 * 1024 * 1024
-  }
+    fileSize: 50 * 1024 * 1024,
+  },
 });
+
+// =====================================================
+// UPLOAD FILE TO SUPABASE
+// =====================================================
+
+const uploadToSupabase = async (file, folder) => {
+  const extension = path.extname(file.originalname).toLowerCase();
+
+  const fileName = `${folder}/${crypto.randomUUID()}${extension}`;
+
+  const { data, error } = await supabase.storage
+    .from(BUCKET_NAME)
+    .upload(fileName, file.buffer, {
+      contentType: file.mimetype,
+      upsert: false,
+    });
+
+  if (error) {
+    throw error;
+  }
+
+  return data.path;
+};
+
+// =====================================================
+// CREATE SIGNED URL
+// =====================================================
+
+const getFileUrl = async (filePath) => {
+  if (!filePath) return null;
+
+  // Keep old URLs working for existing records.
+  if (
+    filePath.startsWith("http://") ||
+    filePath.startsWith("https://") ||
+    filePath.startsWith("/uploads/")
+  ) {
+    return filePath;
+  }
+
+  const { data, error } = await supabase.storage
+    .from(BUCKET_NAME)
+    .createSignedUrl(filePath, SIGNED_URL_EXPIRY);
+
+  if (error) {
+    throw error;
+  }
+
+  return data.signedUrl;
+};
+
+// =====================================================
+// FORMAT BOOK RESPONSE
+// =====================================================
+
+const formatBook = async (book) => {
+  const bookData = book.toJSON();
+
+  bookData.cover_image = await getFileUrl(bookData.cover_image);
+  bookData.sample_url = await getFileUrl(bookData.sample_url);
+  bookData.full_content_url = await getFileUrl(
+    bookData.full_content_url
+  );
+
+  return bookData;
+};
+
+// =====================================================
+// DELETE FILES FROM SUPABASE
+// =====================================================
+
+const deleteFromSupabase = async (filePaths) => {
+  const paths = filePaths.filter(
+    (filePath) =>
+      filePath &&
+      !filePath.startsWith("http://") &&
+      !filePath.startsWith("https://") &&
+      !filePath.startsWith("/uploads/")
+  );
+
+  if (paths.length === 0) return;
+
+  const { error } = await supabase.storage
+    .from(BUCKET_NAME)
+    .remove(paths);
+
+  if (error) {
+    throw error;
+  }
+};
 
 // =====================================================
 // GET ALL BOOKS
@@ -70,15 +160,19 @@ const upload = multer({
 router.get("/", async (req, res) => {
   try {
     const books = await Book.findAll({
-      order: [["id", "DESC"]]
+      order: [["id", "DESC"]],
     });
 
-    res.json(books);
+    const formattedBooks = await Promise.all(
+      books.map((book) => formatBook(book))
+    );
+
+    res.json(formattedBooks);
   } catch (err) {
-    console.error("❌ Get books error:", err);
+    console.error("Get books error:", err);
 
     res.status(500).json({
-      error: "Failed to fetch books"
+      error: "Failed to fetch books",
     });
   }
 });
@@ -93,16 +187,18 @@ router.get("/:id", async (req, res) => {
 
     if (!book) {
       return res.status(404).json({
-        error: "Book not found"
+        error: "Book not found",
       });
     }
 
-    res.json(book);
+    const formattedBook = await formatBook(book);
+
+    res.json(formattedBook);
   } catch (err) {
-    console.error("❌ Get book error:", err);
+    console.error("Get book error:", err);
 
     res.status(500).json({
-      error: err.message
+      error: "Failed to fetch book",
     });
   }
 });
@@ -117,95 +213,92 @@ router.post(
   upload.fields([
     { name: "cover_file", maxCount: 1 },
     { name: "sample_file", maxCount: 1 },
-    { name: "book_file", maxCount: 1 }
+    { name: "book_file", maxCount: 1 },
   ]),
   async (req, res) => {
-    try {
-      const {
-        title,
-        author,
-        price
-      } = req.body;
+    const uploadedPaths = [];
 
-      // -------------------------
-      // BASIC VALIDATION
-      // -------------------------
+    try {
+      const { title, author, price } = req.body;
 
       if (!title || !title.trim()) {
         return res.status(400).json({
-          error: "Book title is required"
+          error: "Book title is required",
         });
       }
 
-      if (price === undefined || price === "") {
+      if (
+        price === undefined ||
+        price === "" ||
+        !Number.isFinite(Number(price)) ||
+        Number(price) < 0
+      ) {
         return res.status(400).json({
-          error: "Price is required"
+          error: "Please enter a valid price",
         });
       }
 
-      if (Number(price) < 0) {
+      if (!req.files?.book_file?.[0]) {
         return res.status(400).json({
-          error: "Price cannot be negative"
+          error: "Book PDF is required",
         });
       }
 
-      // -------------------------
-      // REQUIRED FILES
-      // -------------------------
-
-      if (!req.files?.book_file) {
+      if (!req.files?.cover_file?.[0]) {
         return res.status(400).json({
-          error: "Book PDF is required"
+          error: "Cover image is required",
         });
       }
 
-      if (!req.files?.cover_file) {
+      if (!req.files?.sample_file?.[0]) {
         return res.status(400).json({
-          error: "Cover image is required"
+          error: "Sample PDF is required",
         });
       }
 
-      if (!req.files?.sample_file) {
-        return res.status(400).json({
-          error: "Sample PDF is required"
-        });
-      }
+      const coverPath = await uploadToSupabase(
+        req.files.cover_file[0],
+        "covers"
+      );
+      uploadedPaths.push(coverPath);
 
-      // -------------------------
-      // FILE PATHS
-      // -------------------------
+      const samplePath = await uploadToSupabase(
+        req.files.sample_file[0],
+        "samples"
+      );
+      uploadedPaths.push(samplePath);
 
-      const coverFile = req.files.cover_file[0];
-      const sampleFile = req.files.sample_file[0];
-      const bookFile = req.files.book_file[0];
-
-      const coverUrl = `/uploads/books/${coverFile.filename}`;
-      const sampleUrl = `/uploads/books/${sampleFile.filename}`;
-      const bookUrl = `/uploads/books/${bookFile.filename}`;
-
-      // -------------------------
-      // CREATE BOOK
-      // -------------------------
+      const bookPath = await uploadToSupabase(
+        req.files.book_file[0],
+        "books"
+      );
+      uploadedPaths.push(bookPath);
 
       const book = await Book.create({
         title: title.trim(),
         author: author ? author.trim() : null,
-        cover_image: coverUrl,
+        cover_image: coverPath,
         price: Number(price),
-        sample_url: sampleUrl,
-        full_content_url: bookUrl
+        sample_url: samplePath,
+        full_content_url: bookPath,
       });
 
       res.status(201).json({
         message: "Book added successfully",
-        book
+        book: await formatBook(book),
       });
-
     } catch (err) {
-      console.error("❌ Add book error:", err);
+      console.error("Add book error:", err);
+
+      // Remove uploaded files if database creation fails.
+      try {
+        await deleteFromSupabase(uploadedPaths);
+      } catch (deleteError) {
+        console.error("Upload cleanup error:", deleteError);
+      }
 
       res.status(500).json({
-        error: err.message
+        error: err.message || "Failed to add book",
       });
     }
   }
@@ -221,73 +314,105 @@ router.put(
   upload.fields([
     { name: "cover_file", maxCount: 1 },
     { name: "sample_file", maxCount: 1 },
-    { name: "book_file", maxCount: 1 }
+    { name: "book_file", maxCount: 1 },
   ]),
   async (req, res) => {
+    const uploadedPaths = [];
+
     try {
       const book = await Book.findByPk(req.params.id);
 
       if (!book) {
         return res.status(404).json({
-          error: "Book not found"
+          error: "Book not found",
         });
       }
 
       const { title, author, price } = req.body;
 
-if (!title || !title.trim()) {
-  return res.status(400).json({
-    message: "Title is required",
-  });
-}
-
-if (price === undefined || price === "") {
-  return res.status(400).json({
-    message: "Price is required",
-  });
-}
-
-if (Number.isNaN(Number(price)) || Number(price) < 0) {
-  return res.status(400).json({
-    message: "Please enter a valid price",
-  });
-}
-
-const updateData = {
-  title: title.trim(),
-  author: author ? author.trim() : null,
-  price: Number(price),
-};
-      // New cover uploaded
-      if (req.files?.cover_file) {
-        updateData.cover_image =
-          `/uploads/books/${req.files.cover_file[0].filename}`;
+      if (!title || !title.trim()) {
+        return res.status(400).json({
+          error: "Title is required",
+        });
       }
 
-      // New sample uploaded
-      if (req.files?.sample_file) {
-        updateData.sample_url =
-          `/uploads/books/${req.files.sample_file[0].filename}`;
+      if (
+        price === undefined ||
+        price === "" ||
+        !Number.isFinite(Number(price)) ||
+        Number(price) < 0
+      ) {
+        return res.status(400).json({
+          error: "Please enter a valid price",
+        });
       }
 
-      // New full book uploaded
-      if (req.files?.book_file) {
-        updateData.full_content_url =
-          `/uploads/books/${req.files.book_file[0].filename}`;
+      const updateData = {
+        title: title.trim(),
+        author: author ? author.trim() : null,
+        price: Number(price),
+      };
+
+      const oldPaths = [];
+
+      if (req.files?.cover_file?.[0]) {
+        const newPath = await uploadToSupabase(
+          req.files.cover_file[0],
+          "covers"
+        );
+
+        uploadedPaths.push(newPath);
+        updateData.cover_image = newPath;
+        oldPaths.push(book.cover_image);
+      }
+
+      if (req.files?.sample_file?.[0]) {
+        const newPath = await uploadToSupabase(
+          req.files.sample_file[0],
+          "samples"
+        );
+
+        uploadedPaths.push(newPath);
+        updateData.sample_url = newPath;
+        oldPaths.push(book.sample_url);
+      }
+
+      if (req.files?.book_file?.[0]) {
+        const newPath = await uploadToSupabase(
+          req.files.book_file[0],
+          "books"
+        );
+
+        uploadedPaths.push(newPath);
+        updateData.full_content_url = newPath;
+        oldPaths.push(book.full_content_url);
       }
 
       await book.update(updateData);
 
+      // Delete replaced files after successful database update.
+      try {
+        await deleteFromSupabase(oldPaths);
+      } catch (deleteError) {
+        console.error("Old file cleanup error:", deleteError);
+      }
+
       res.json({
         message: "Book updated successfully",
-        book
+        book: await formatBook(book),
       });
-
     } catch (err) {
-      console.error("❌ Update error:", err);
+      console.error("Update book error:", err);
+
+      // Clean up newly uploaded files if update fails.
+      try {
+        await deleteFromSupabase(uploadedPaths);
+      } catch (deleteError) {
+        console.error("Upload cleanup error:", deleteError);
+      }
 
       res.status(500).json({
-        error: err.message
+        error: err.message || "Failed to update book",
       });
     }
   }
@@ -303,39 +428,32 @@ router.delete("/:id", adminAuth, async (req, res) => {
 
     if (!book) {
       return res.status(404).json({
-        error: "Book not found"
+        error: "Book not found",
       });
     }
 
-    // Delete associated files
     const filesToDelete = [
       book.cover_image,
       book.sample_url,
-      book.full_content_url
+      book.full_content_url,
     ];
-
-    filesToDelete.forEach((fileUrl) => {
-      if (fileUrl) {
-        const fileName = path.basename(fileUrl);
-        const filePath = path.join(uploadDir, fileName);
-
-        if (fs.existsSync(filePath)) {
-          fs.unlinkSync(filePath);
-        }
-      }
-    });
 
     await book.destroy();
 
-    res.json({
-      message: "Book deleted successfully"
-    });
+    try {
+      await deleteFromSupabase(filesToDelete);
+    } catch (deleteError) {
+      console.error("Supabase file deletion error:", deleteError);
+    }
 
+    res.json({
+      message: "Book deleted successfully",
+    });
   } catch (err) {
-    console.error("❌ Delete error:", err);
+    console.error("Delete book error:", err);
 
     res.status(500).json({
-      error: err.message
+      error: "Failed to delete book",
     });
   }
 });
@@ -345,11 +463,12 @@ router.delete("/:id", adminAuth, async (req, res) => {
 // =====================================================
 
 router.use((err, req, res, next) => {
-  console.error("❌ Upload error:", err);
+  console.error("Upload error:", err);
 
   res.status(400).json({
-    error: err.message || "File upload failed"
+    error: err.message || "File upload failed",
   });
 });
 
 module.exports = router;
+```
